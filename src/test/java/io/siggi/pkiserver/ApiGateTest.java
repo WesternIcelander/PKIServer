@@ -43,6 +43,12 @@ class ApiGateTest {
             request.response.setContentType("text/plain");
             request.response.contentLength(reply.length);
             request.response.write(reply);
+            return 200;
+        });
+        server.getApi().registerUpload("/api/fail", (request, body) -> {
+            uploads.incrementAndGet();
+            Api.error(request, 400, "Bad Request", "always fails", false);
+            return 400;
         });
     }
 
@@ -308,6 +314,46 @@ class ApiGateTest {
         assertEquals(405, r.status());
         assertEquals("GET, HEAD, OPTIONS", r.headers().get("allow"));
         assertEquals("use GET", r.error());
+    }
+
+    @Test
+    void failedUploadsBlockTheClient() throws Exception {
+        start("[\"127.0.0.1\"]", "{\"uploadsPerMinutePerIp\": 1000}");
+        String v6 = "X-Forwarded-Proto: https\nX-Forwarded-For: 2001:db8:1:2::1\n";
+        String sameV6Net = "X-Forwarded-Proto: https\nX-Forwarded-For: 2001:db8:1:2:ffff::9\n";
+        String otherV6Net = "X-Forwarded-Proto: https\nX-Forwarded-For: 2001:db8:1:3::1\n";
+        // Successful uploads don't count.
+        for (int i = 0; i < 5; i++) assertEquals(200, post("/api/test", VIA_PROXY, BODY).status());
+        for (int i = 0; i < FailureLimiter.MAX_FAILURES - 1; i++) {
+            assertEquals(400, post("/api/fail", VIA_PROXY, BODY).status());
+        }
+        // Too large counts too: the 60th failure.
+        byte[] tooBig = new byte[(int) server.getConfig().limits().maxUploadBytes() + 1];
+        assertEquals(413, post("/api/test", VIA_PROXY, tooBig).status());
+        int handled = uploads.get();
+
+        // Blocked on every upload endpoint, before the body is read or anything is handled.
+        for (String path : new String[]{"/api/fail", "/api/test", "/api/certificate", "/api/crl"}) {
+            Response r = post(path, VIA_PROXY, BODY);
+            assertEquals(429, r.status(), path);
+            assertTrue(r.error().contains("too many failed uploads from 203.0.113.7"), r.error());
+            long retryAfter = Long.parseLong(r.headers().get("retry-after"));
+            assertTrue(retryAfter > 3500 && retryAfter <= 3600, "" + retryAfter);
+        }
+        Response r = send("POST /api/test HTTP/1.1\nHost: pki.test\n" + VIA_PROXY
+                + "Content-Type: application/pkix-crl\nContent-Length: 500000\n", null);
+        assertEquals(429, r.status(), "answered without waiting for the body");
+        assertEquals(handled, uploads.get());
+        // Reads aren't affected.
+        assertEquals(404, get("/api/crl/nope", VIA_PROXY).status());
+
+        // IPv6 counts per /64.
+        for (int i = 0; i < FailureLimiter.MAX_FAILURES; i++) {
+            assertEquals(400, post("/api/fail", v6, BODY).status());
+        }
+        assertEquals(429, post("/api/test", sameV6Net, BODY).status());
+        assertTrue(post("/api/test", sameV6Net, BODY).error().contains("2001:db8:1:2::/64"));
+        assertEquals(200, post("/api/test", otherV6Net, BODY).status());
     }
 
     @Test

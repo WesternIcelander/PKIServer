@@ -110,13 +110,13 @@ final class CrlUpload implements Api.UploadHandler {
     }
 
     @Override
-    public void handle(HTTPRequest request, byte[] body) throws Exception {
+    public int handle(HTTPRequest request, byte[] body) throws Exception {
         List<X509CRL> crls;
         try {
             crls = X509Util.parseCrls(body);
         } catch (InvalidX509Exception e) {
             Api.error(request, 400, "Bad Request", "could not parse CRL: " + e.getMessage(), false);
-            return;
+            return 400;
         }
 
         List<Integer> order = new ArrayList<>();
@@ -154,12 +154,15 @@ final class CrlUpload implements Api.UploadHandler {
         json.add("crls", results);
         if (allAccepted) {
             Api.json(request, 200, "OK", json);
+            return 200;
         } else if (onlyConflicts) {
             json.addProperty("error", firstError);
             Api.json(request, 409, "Conflict", json);
+            return 409;
         } else {
             json.addProperty("error", firstError);
             Api.json(request, 400, "Bad Request", json);
+            return 400;
         }
     }
 

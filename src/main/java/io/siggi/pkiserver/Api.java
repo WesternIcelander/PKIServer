@@ -35,10 +35,16 @@ final class Api {
     static final String PREFIX = "/api";
     static final String JSON = "application/json; charset=utf-8";
 
-    /** Handles an upload whose body has passed the gate, rate limit and size limit. */
+    /** Handles an upload whose body has passed the gate, rate limits and size limit. */
     @FunctionalInterface
     interface UploadHandler {
-        void handle(HTTPRequest request, byte[] body) throws Exception;
+        /**
+         * Handles the upload and sends the response.
+         *
+         * @return the status sent; anything but 200 counts as a failed attempt for the
+         *         {@link FailureLimiter}
+         */
+        int handle(HTTPRequest request, byte[] body) throws Exception;
     }
 
     /**
@@ -53,14 +59,15 @@ final class Api {
     private final Config config;
     private final List<IP> trustedProxies;
     private final RateLimiter rateLimiter;
+    private final FailureLimiter failureLimiter;
     private final Map<String, UploadHandler> uploads = new ConcurrentHashMap<>();
     private final Map<String, GetHandler> reads = new ConcurrentHashMap<>();
 
     Api(Config config) {
-        this(config, new RateLimiter(config.limits().uploadsPerMinutePerIp()));
+        this(config, new RateLimiter(config.limits().uploadsPerMinutePerIp()), new FailureLimiter());
     }
 
-    Api(Config config, RateLimiter rateLimiter) {
+    Api(Config config, RateLimiter rateLimiter, FailureLimiter failureLimiter) {
         this.config = config;
         List<IP> proxies = new ArrayList<>();
         for (String proxy : config.trustedProxies()) {
@@ -68,6 +75,7 @@ final class Api {
         }
         this.trustedProxies = List.copyOf(proxies);
         this.rateLimiter = rateLimiter;
+        this.failureLimiter = failureLimiter;
     }
 
     static boolean isApiPath(String path) {
@@ -122,6 +130,16 @@ final class Api {
         }
 
         String client = request.getIPAddress();
+        // Too many failed uploads: refused without reading the body or doing anything else.
+        String failureKey = FailureLimiter.clientKey(client);
+        long blockedFor = failureLimiter.blockedForSeconds(failureKey);
+        if (blockedFor > 0) {
+            log.fine(() -> "Refused upload from " + client + " to " + request.url + ": too many failed uploads");
+            request.response.setHeader("Retry-After", Long.toString(blockedFor));
+            error(request, 429, "Too Many Requests", "too many failed uploads from " + failureKey
+                    + ", try again in " + blockedFor + " s", true);
+            return;
+        }
         if (!rateLimiter.tryAcquire(client)) {
             long retryAfter = rateLimiter.retryAfterSeconds(client);
             log.info("Rate limited upload from " + client + " to " + request.url);
@@ -137,9 +155,18 @@ final class Api {
         } catch (TooLargeException e) {
             error(request, 413, "Content Too Large",
                     "upload exceeds the limit of " + config.limits().maxUploadBytes() + " bytes", true);
+            recordFailure(failureKey, request);
             return;
         }
-        upload.handle(request, body);
+        if (upload.handle(request, body) != 200) recordFailure(failureKey, request);
+    }
+
+    private void recordFailure(String failureKey, HTTPRequest request) {
+        if (failureLimiter.recordFailure(failureKey)) {
+            log.warning("Blocking uploads from " + failureKey + " (last from " + request.getIPAddress() + "): "
+                    + FailureLimiter.MAX_FAILURES + " failed uploads within "
+                    + FailureLimiter.WINDOW.toMinutes() + " minutes");
+        }
     }
 
     /** Dispatches to a {@link #registerGet read-only endpoint}, if one matches. */

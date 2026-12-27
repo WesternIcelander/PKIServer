@@ -30,6 +30,19 @@ java -jar PKIServer.jar [--config config.json]
 }
 ```
 
+### Upload limits
+
+`POST /api/certificate` and `POST /api/crl` share these limits, per client address (taken
+from `X-Forwarded-For` when the request comes through a trusted proxy):
+
+- `limits.uploadsPerMinutePerIp` uploads per minute per IP address (`429` beyond that);
+- `limits.maxUploadBytes` per request body (`413`);
+- at most 60 failed uploads in any hour (a sliding window) per IPv4 address or IPv6 /64.
+  Every upload that isn't answered with `200` counts as one failure, including `413`
+  (but not `429` or a server error). A client at the limit gets `429` with `Retry-After`
+  on both endpoints, before its body is read or anything else is done, until its oldest
+  failure in the window is an hour old. This is kept in memory only, so a restart clears it.
+
 ## Notifications
 
 Optional. With a `webhook` and/or `email` under `notifications`, the server checks every

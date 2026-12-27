@@ -89,8 +89,8 @@ Whatever proxy you use (the nginx config here, Caddy, HAProxy, a load balancer):
   `https` on 443 (nginx: `proxy_set_header X-Forwarded-Proto $scheme;`). Never pass a
   client-supplied value through unchanged.
 - **Set `X-Forwarded-For`** to the client address. PKIServer uses it (only from trusted
-  proxies) for the per-IP upload rate limit; without it, every upload counts against the
-  proxy's own address.
+  proxies) for the per-client upload limits; without it, every upload counts against the
+  proxy's own address, and 60 failed uploads from anyone block uploads for everyone.
 - Optionally refuse `/api/*` on port 80 at the proxy, as `nginx.conf` does, so a request
   body sent over plain HTTP isn't forwarded at all. PKIServer refuses it either way.
 - Allow request bodies at least as large as `limits.maxUploadBytes` (default 1 MiB) on 443.

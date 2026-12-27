@@ -91,13 +91,13 @@ final class CertificateUpload implements Api.UploadHandler {
     }
 
     @Override
-    public void handle(HTTPRequest request, byte[] body) throws Exception {
+    public int handle(HTTPRequest request, byte[] body) throws Exception {
         List<X509Certificate> certs;
         try {
             certs = X509Util.parseCertificates(body);
         } catch (InvalidX509Exception e) {
             Api.error(request, 400, "Bad Request", "could not parse certificate: " + e.getMessage(), false);
-            return;
+            return 400;
         }
 
         Outcome[] outcomes = new Outcome[certs.size()];
@@ -126,12 +126,15 @@ final class CertificateUpload implements Api.UploadHandler {
         json.add("certificates", results);
         if (allAccepted) {
             Api.json(request, 200, "OK", json);
+            return 200;
         } else if (onlyConflicts) {
             json.addProperty("error", firstError(outcomes));
             Api.json(request, 409, "Conflict", json);
+            return 409;
         } else {
             json.addProperty("error", firstError(outcomes));
             Api.json(request, 400, "Bad Request", json);
+            return 400;
         }
     }
 
