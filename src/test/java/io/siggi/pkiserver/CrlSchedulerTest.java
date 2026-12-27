@@ -186,6 +186,25 @@ class CrlSchedulerTest {
     }
 
     @Test
+    void rule5AtPromotionAllowsLeavingOutExpiredCertificates() throws Exception {
+        // Serial 6 is an end-entity certificate on this server that expired a day ago.
+        KeyPairGenerator gen = KeyPairGenerator.getInstance("EC");
+        gen.initialize(new ECGenParameterSpec("secp256r1"));
+        JcaX509v3CertificateBuilder b = new JcaX509v3CertificateBuilder(new X500Name(ROOT_DN), BigInteger.valueOf(6),
+                Date.from(NOW.minus(Duration.ofDays(30))), Date.from(NOW.minus(Duration.ofDays(1))),
+                new X500Name("CN=Six"), gen.generateKeyPair().getPublic());
+        b.addExtension(Extension.basicConstraints, true, new BasicConstraints(false));
+        store().addEndEntityCert(SLUG, new JcaX509CertificateConverter().getCertificate(
+                b.build(new JcaContentSignerBuilder("SHA256withECDSA").build(rootKey.getPrivate()))), NOW);
+        store.addCrl(SLUG, crl(1, NOW.minus(Duration.ofHours(1)), 5, 6), CrlState.CURRENT, NOW);
+        store.addCrl(SLUG, crl(2, NOW.minus(Duration.ofMinutes(1)), 5), CrlState.PENDING, NOW);
+
+        assertEquals(n(2), new CrlScheduler(store, Clock.systemUTC()).promoteDue(SLUG, NOW).number());
+        assertEquals(CrlState.CURRENT, state(2));
+        assertTrue(store.discardedCrls(SLUG).isEmpty());
+    }
+
+    @Test
     void rule5FailureFallsBackToLowerDueCrl() throws Exception {
         store().addCrl(SLUG, crl(1, NOW.minus(Duration.ofDays(3)), 5), CrlState.CURRENT, NOW);
         store.addCrl(SLUG, crl(2, NOW.minus(Duration.ofDays(2)), 5), CrlState.PENDING, NOW);

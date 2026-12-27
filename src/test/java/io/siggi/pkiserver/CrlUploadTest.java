@@ -87,6 +87,16 @@ class CrlUploadTest {
                 b.build(new JcaContentSignerBuilder("SHA256withECDSA").build(issuerKey.getPrivate())));
     }
 
+    /** A certificate issued by the root, valid from 30 days ago until {@code notAfter}. */
+    private static X509Certificate issued(String subject, long serial, Instant notAfter, boolean ca) throws Exception {
+        JcaX509v3CertificateBuilder b = new JcaX509v3CertificateBuilder(new X500Name(ROOT_DN),
+                BigInteger.valueOf(serial), Date.from(NOW.minus(Duration.ofDays(30))), Date.from(notAfter),
+                new X500Name(subject), keyPair().getPublic());
+        b.addExtension(Extension.basicConstraints, true, new BasicConstraints(ca));
+        return new JcaX509CertificateConverter().getCertificate(
+                b.build(new JcaContentSignerBuilder("SHA256withECDSA").build(rootKey.getPrivate())));
+    }
+
     /** CRL builder: issued by the root, valid for 7 days from {@code thisUpdate}. */
     private static final class Crl {
         String issuer = ROOT_DN;
@@ -467,6 +477,35 @@ class CrlUploadTest {
         // adding serials is fine
         r = upload(crl(2, ago(Duration.ofMinutes(5))).revoke(0xa1, 0xb2, 0xc3));
         assertEquals(200, r.status(), r.json().toString());
+    }
+
+    @Test
+    void rule5AllowsLeavingOutExpiredCertificates() throws Exception {
+        // a1: expired end-entity, b2: end-entity expiring in 10 days, c3: expired intermediate,
+        // d4: a serial this server has no certificate for.
+        store().addEndEntityCert("root2026", issued("CN=a1", 0xa1, ago(Duration.ofDays(1)), false), NOW);
+        store.addEndEntityCert("root2026", issued("CN=b2", 0xb2, in(Duration.ofDays(10)), false), NOW);
+        store.addSigningCert("old", issued("CN=Old", 0xc3, ago(Duration.ofDays(1)), true));
+        start();
+        assertEquals(200, upload(crl(1, ago(Duration.ofMinutes(10))).revoke(0xa1, 0xb2, 0xc3, 0xd4)).status());
+
+        Response r = upload(crl(2, ago(Duration.ofMinutes(5))).revoke(0xb2, 0xd4));
+        assertEquals(200, r.status(), r.json().toString());
+        assertEquals(CrlState.CURRENT, state(2));
+
+        r = upload(crl(3, ago(Duration.ofMinutes(4))).revoke(0xd4));
+        assertEquals(409, r.status());
+        assertTrue(r.error().contains("1 serial(s)") && r.error().contains("b2"), r.error());
+        r = upload(crl(3, ago(Duration.ofMinutes(4))).revoke(0xb2));
+        assertEquals(409, r.status());
+        assertTrue(r.error().contains("d4"), r.error());
+
+        // A pre-signed CRL may leave out a certificate that will have expired by its thisUpdate.
+        r = upload(crl(3, in(Duration.ofDays(5))).revoke(0xd4));
+        assertEquals(409, r.status(), "b2 is still valid on day 5");
+        r = upload(crl(3, in(Duration.ofDays(11))).revoke(0xd4));
+        assertEquals(200, r.status(), r.json().toString());
+        assertEquals(CrlState.PENDING, state(3));
     }
 
     @Test

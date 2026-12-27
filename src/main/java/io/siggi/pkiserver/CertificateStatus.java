@@ -22,8 +22,9 @@ import java.util.Locale;
  * CRL, or because a signing certificate above it is revoked by its own issuer's current CRL),
  * expired, not yet valid, or valid.
  * <p>
- * Revocation is read from the current CRLs on this server only. Since a current CRL never drops
- * an entry (CRL rule 5), a certificate once shown as revoked stays revoked.
+ * Revocation is read from the current CRLs on this server only. A current CRL only drops an
+ * entry once this server has the certificate and it has expired (CRL rule 5), so a certificate
+ * once shown as revoked stays revoked until it expires; after that it may show as expired.
  *
  * @param ee         the certificate
  * @param now        when this was computed

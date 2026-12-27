@@ -197,7 +197,8 @@ final class CrlScheduler {
 
             StoredCrl promote = null;
             for (StoredCrl candidate : due) {
-                String unrevoked = current == null ? null : CrlUpload.unrevokedError(current, candidate.crl());
+                String unrevoked = current == null ? null
+                        : CrlUpload.unrevokedError(store, slug, current, candidate.crl());
                 if (unrevoked == null) {
                     promote = candidate;
                     break;

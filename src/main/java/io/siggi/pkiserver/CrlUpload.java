@@ -5,6 +5,7 @@ import com.google.gson.JsonObject;
 import io.siggi.http.HTTPRequest;
 import io.siggi.pkiserver.store.CrlState;
 import io.siggi.pkiserver.store.DiscardedCrl;
+import io.siggi.pkiserver.store.EndEntityCert;
 import io.siggi.pkiserver.store.SigningCert;
 import io.siggi.pkiserver.store.Store;
 import io.siggi.pkiserver.store.StoreException;
@@ -17,6 +18,7 @@ import java.math.BigInteger;
 import java.security.GeneralSecurityException;
 import java.security.cert.X509CRL;
 import java.security.cert.X509CRLEntry;
+import java.security.cert.X509Certificate;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -43,7 +45,9 @@ import java.util.logging.Logger;
  *   <li>if {@code thisUpdate <= now} it becomes current and every pending CRL of the CA is
  *       discarded;</li>
  *   <li>otherwise it becomes pending;</li>
- *   <li>it lists every serial that the current CRL lists.</li>
+ *   <li>it lists every serial that the current CRL lists, except for certificates this server
+ *       has (end-entity certificates stored under the CA, and signing certificates it issued)
+ *       that have expired by its {@code thisUpdate}.</li>
  * </ol>
  * <p>
  * The CRLs of one body are processed in increasing CRL Number order, so a batch of pre-signed
@@ -271,8 +275,14 @@ final class CrlUpload implements Api.UploadHandler {
 
         // Rule 5: no un-revoking.
         if (current != null) {
-            String unrevoked = unrevokedError(current, crl);
+            String unrevoked = unrevokedError(store, slug, current, crl);
             if (unrevoked != null) throw new Rejection(409, unrevoked);
+            List<BigInteger> dropped = droppedExpired(store, slug, current, crl);
+            if (!dropped.isEmpty()) {
+                log.info("CRL #" + number + " of \"" + slug + "\" leaves out " + dropped.size()
+                        + " entr" + (dropped.size() == 1 ? "y" : "ies") + " of expired certificates: "
+                        + formatSerials(dropped));
+            }
         }
 
         if (immediate) {
@@ -300,21 +310,69 @@ final class CrlUpload implements Api.UploadHandler {
 
     /**
      * Rule 5: the error message if {@code next} doesn't list every serial that the current CRL
-     * {@code current} lists, else null.
+     * {@code current} lists, else null. A serial may be left out only if {@link #expiredBy} says
+     * its certificate had expired by {@code next}'s thisUpdate.
      */
-    static String unrevokedError(StoredCrl current, X509CRL next) {
-        List<BigInteger> missing = missingSerials(current.crl(), next);
+    static String unrevokedError(Store store, String slug, StoredCrl current, X509CRL next) {
+        List<BigInteger> missing = new ArrayList<>();
+        Instant thisUpdate = next.getThisUpdate().toInstant();
+        for (BigInteger serial : missingSerials(current.crl(), next)) {
+            if (!expiredBy(store, slug, serial, thisUpdate)) missing.add(serial);
+        }
         if (missing.isEmpty()) return null;
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < missing.size() && i < MAX_LISTED_SERIALS; i++) {
-            if (i > 0) sb.append(", ");
-            sb.append(X509Util.formatSerial(missing.get(i)));
-        }
-        if (missing.size() > MAX_LISTED_SERIALS) {
-            sb.append(" and ").append(missing.size() - MAX_LISTED_SERIALS).append(" more");
-        }
         return missing.size() + " serial(s) revoked by the current CRL #" + current.number()
-                + " are missing (certificates can't be un-revoked): " + sb;
+                + " are missing (certificates can't be un-revoked, and entries can only be left out"
+                + " once this server has the certificate and it has expired): " + formatSerials(missing);
+    }
+
+    /** The serials of the current CRL that {@code next} leaves out because their certificates expired. */
+    static List<BigInteger> droppedExpired(Store store, String slug, StoredCrl current, X509CRL next) {
+        List<BigInteger> dropped = new ArrayList<>();
+        Instant thisUpdate = next.getThisUpdate().toInstant();
+        for (BigInteger serial : missingSerials(current.crl(), next)) {
+            if (expiredBy(store, slug, serial, thisUpdate)) dropped.add(serial);
+        }
+        return dropped;
+    }
+
+    /**
+     * Whether the certificate with {@code serial} issued by signing certificate {@code slug} is on
+     * this server (as an end-entity certificate stored under {@code slug}, or as a signing
+     * certificate it issued) and had expired by {@code when}. A serial the server has no
+     * certificate for never counts as expired: its entry can't be left out.
+     */
+    static boolean expiredBy(Store store, String slug, BigInteger serial, Instant when) {
+        EndEntityCert ee = store.endEntityCert(slug, X509Util.formatSerial(serial));
+        if (ee != null) return when.isAfter(ee.cert().getNotAfter().toInstant());
+        SigningCert issuer = store.signingCert(slug);
+        if (issuer == null) return false;
+        for (SigningCert sc : store.signingCerts()) {
+            X509Certificate cert = sc.cert();
+            // The issuer itself (a root's own serial) doesn't count.
+            if (sc.slug().equals(slug) || !cert.getSerialNumber().equals(serial)
+                    || !cert.getIssuerX500Principal().equals(issuer.subject())) {
+                continue;
+            }
+            try {
+                cert.verify(issuer.cert().getPublicKey());
+            } catch (GeneralSecurityException | RuntimeException e) {
+                continue;
+            }
+            return when.isAfter(cert.getNotAfter().toInstant());
+        }
+        return false;
+    }
+
+    private static String formatSerials(List<BigInteger> serials) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < serials.size() && i < MAX_LISTED_SERIALS; i++) {
+            if (i > 0) sb.append(", ");
+            sb.append(X509Util.formatSerial(serials.get(i)));
+        }
+        if (serials.size() > MAX_LISTED_SERIALS) {
+            sb.append(" and ").append(serials.size() - MAX_LISTED_SERIALS).append(" more");
+        }
+        return sb.toString();
     }
 
     /** Serials listed in {@code previous} but not in {@code next}, in increasing order. */
