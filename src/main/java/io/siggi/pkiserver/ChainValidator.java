@@ -30,13 +30,13 @@ import java.util.Set;
  * <p>
  * The only trust anchors are the installed roots; the JDK trust store is never used. Paths
  * are built only through installed intermediates (whatever else a client sends is ignored),
- * validated with the JDK's PKIX {@link CertPathValidator}, and then checked for revocation
- * against our own current CRLs (PKIX revocation checking is off: the server never fetches
- * anything).
+ * validated with the JDK's PKIX {@link CertPathValidator} (with revocation checking off: the
+ * server never fetches anything).
  * <p>
- * Certificates that aren't valid yet are accepted: the path is validated at the later of now
- * and the target's {@code notBefore}, so a CA renewed ahead of time can be published early.
- * An expired target is rejected.
+ * A path is validated at the latest {@code notBefore} on it, so the certificate itself may be
+ * expired, not yet valid (e.g. a CA renewed ahead of time) or revoked, as long as it was issued
+ * properly. For uploads ({@link #validateUpload}), the signing certificates above it must
+ * still be valid, so a revoked or expired CA can't get new certificates published.
  */
 final class ChainValidator {
     /** Longest chain considered (target + intermediates + root), against loops and blowups. */
@@ -56,51 +56,36 @@ final class ChainValidator {
     }
 
     /**
-     * Validates {@code target} at {@code now}.
+     * Validates an uploaded certificate at {@code now}: like {@link #validate}, and in addition
+     * no signing certificate on the path may have expired by {@code now} or be revoked by its
+     * issuer's current CRL on this server. The certificate itself may be expired or revoked.
      *
      * @return the issuing signing certificates, the direct issuer first and the root last
-     * @throws ValidationException with a human-readable reason if no valid path exists
+     * @throws ValidationException with a human-readable reason if no such path exists
      */
-    List<SigningCert> validate(X509Certificate target, Instant now) throws ValidationException {
-        if (target.getNotAfter().toInstant().isBefore(now)) {
-            throw new ValidationException("certificate expired on " + target.getNotAfter().toInstant());
-        }
-        List<SigningCert> roots = new ArrayList<>();
-        for (SigningCert sc : store.signingCerts()) {
-            if (sc.role() == CaRole.ROOT) roots.add(sc);
-        }
-        if (roots.isEmpty()) {
-            throw new ValidationException("no root is installed on this server");
-        }
-        List<List<SigningCert>> candidates = new ArrayList<>();
-        findPaths(target, new ArrayList<>(), candidates);
-        if (candidates.isEmpty()) {
-            throw new ValidationException(noPathReason(target));
-        }
-        Instant at = target.getNotBefore().toInstant().isAfter(now) ? target.getNotBefore().toInstant() : now;
-        String firstProblem = null;
-        for (List<SigningCert> path : candidates) {
-            String problem = pkixProblem(target, path, roots, at);
-            if (problem == null) problem = revocationProblem(target, path);
-            if (problem == null) return List.copyOf(path);
-            if (firstProblem == null) firstProblem = problem;
-        }
-        throw new ValidationException(firstProblem);
+    List<SigningCert> validateUpload(X509Certificate target, Instant now) throws ValidationException {
+        return validate(target, null, now);
     }
 
     /**
-     * Re-verifies a certificate that is already stored, for the startup integrity check.
+     * Re-verifies a stored certificate, for the startup integrity check.
      * <p>
-     * Like {@link #validate} but independent of the current time and of revocation: stored
-     * objects stay published when they expire or are revoked. Each candidate path is validated
-     * with PKIX at the latest {@code notBefore} on it; whatever passed {@link #validate} when it
-     * was uploaded passes there too, since target and path were then valid at a common instant.
+     * Independent of the current time and of revocation: stored objects stay published when
+     * they, or the signing certificates above them, expire or are revoked. Each candidate path
+     * is validated with PKIX at the latest {@code notBefore} on it, so target and path must have
+     * been valid at a common instant; whatever passed {@link #validateUpload} passes here too.
      *
      * @param issuerSlug if not null, only paths whose direct issuer has this slug count
      * @return the issuing signing certificates, the direct issuer first and the root last
      * @throws ValidationException with a human-readable reason if no such path exists
      */
-    List<SigningCert> verifyStored(X509Certificate target, String issuerSlug) throws ValidationException {
+    List<SigningCert> validate(X509Certificate target, String issuerSlug) throws ValidationException {
+        return validate(target, issuerSlug, null);
+    }
+
+    /** @param now if not null, the signing certificates on the path must be valid at {@code now} */
+    private List<SigningCert> validate(X509Certificate target, String issuerSlug, Instant now)
+            throws ValidationException {
         List<SigningCert> roots = new ArrayList<>();
         for (SigningCert sc : store.signingCerts()) {
             if (sc.role() == CaRole.ROOT) roots.add(sc);
@@ -119,10 +104,39 @@ final class ChainValidator {
                 if (notBefore.isAfter(at)) at = notBefore;
             }
             String problem = pkixProblem(target, path, roots, at);
+            if (problem == null && now != null) problem = issuerProblem(path, now);
             if (problem == null) return List.copyOf(path);
             if (firstProblem == null) firstProblem = problem;
         }
         throw new ValidationException(firstProblem);
+    }
+
+    /**
+     * Why the signing certificates on {@code path} can't issue at {@code now}: one has expired,
+     * or one below the root is revoked by its issuer's current CRL on this server (a CA without
+     * a current CRL revokes nothing); null if they all can. Not yet valid is fine.
+     */
+    private String issuerProblem(List<SigningCert> path, Instant now) {
+        for (int i = 0; i < path.size(); i++) {
+            SigningCert sc = path.get(i);
+            X509Certificate cert = sc.cert();
+            if (now.isAfter(cert.getNotAfter().toInstant())) {
+                return "the signing certificate \"" + sc.slug() + "\" (" + sc.subject().getName()
+                        + ") expired on " + cert.getNotAfter().toInstant();
+            }
+            if (i + 1 < path.size()) {
+                SigningCert issuer = path.get(i + 1);
+                StoredCrl crl = store.currentCrl(issuer.slug());
+                X509CRLEntry entry = crl == null ? null : crl.crl().getRevokedCertificate(cert);
+                if (entry != null) {
+                    return "the signing certificate \"" + sc.slug() + "\" (" + sc.subject().getName()
+                            + ", serial " + X509Util.formatSerial(cert.getSerialNumber()) + ") is revoked by CRL #"
+                            + crl.number() + " of \"" + issuer.slug() + "\" since "
+                            + entry.getRevocationDate().toInstant();
+                }
+            }
+        }
+        return null;
     }
 
     /**
@@ -197,27 +211,5 @@ final class ChainValidator {
         } catch (CertificateException | InvalidAlgorithmParameterException | NoSuchAlgorithmException e) {
             return "certificate path validation failed: " + e.getMessage();
         }
-    }
-
-    /**
-     * Checks every certificate on the path below the root against its issuer's current CRL on
-     * this server; null if none is revoked. A CA without a current CRL revokes nothing.
-     */
-    private String revocationProblem(X509Certificate target, List<SigningCert> path) {
-        X509Certificate cert = target;
-        for (SigningCert issuer : path) {
-            StoredCrl crl = store.currentCrl(issuer.slug());
-            if (crl != null) {
-                X509CRLEntry entry = crl.crl().getRevokedCertificate(cert);
-                if (entry != null) {
-                    return cert.getSubjectX500Principal().getName() + " (serial "
-                            + X509Util.formatSerial(cert.getSerialNumber()) + ") is revoked by CRL #"
-                            + crl.number() + " of \"" + issuer.slug() + "\" since "
-                            + entry.getRevocationDate().toInstant();
-                }
-            }
-            cert = issuer.cert();
-        }
-        return null;
     }
 }

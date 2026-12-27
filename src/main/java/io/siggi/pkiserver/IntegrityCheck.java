@@ -26,7 +26,7 @@ import java.util.logging.Logger;
  *   <li>a root is self-signed and {@code CA:TRUE} (as {@code add-root} requires);</li>
  *   <li>an intermediate is {@code CA:TRUE}, has {@code keyCertSign} (if it has a Key Usage)
  *       and passes PKIX through installed, themselves valid signing certificates up to an
- *       installed root (see {@link ChainValidator#verifyStored}); withholding one
+ *       installed root (see {@link ChainValidator#validate}); withholding one
  *       intermediate can break the path of another, so this repeats until nothing changes;</li>
  *   <li>a CRL is signed by its CA's key, the CA has {@code cRLSign} (if it has a Key Usage),
  *       it is a full CRL and has a {@code nextUpdate} after its {@code thisUpdate};</li>
@@ -97,7 +97,7 @@ final class IntegrityCheck {
             return "Key Usage does not include keyCertSign";
         }
         try {
-            validator.verifyStored(cert, null);
+            validator.validate(cert, null);
             return null;
         } catch (ChainValidator.ValidationException e) {
             return e.getMessage();
@@ -153,7 +153,7 @@ final class IntegrityCheck {
     private String endEntityProblem(SigningCert sc, X509Certificate cert) {
         if (cert.getBasicConstraints() >= 0) return "it is a CA certificate, not an end-entity certificate";
         try {
-            validator.verifyStored(cert, sc.slug());
+            validator.validate(cert, sc.slug());
             return null;
         } catch (ChainValidator.ValidationException e) {
             return e.getMessage();

@@ -24,15 +24,18 @@ import java.util.logging.Logger;
  * The body is one DER certificate or PEM with one or more. Each {@code CA:TRUE} certificate
  * is published under the slug derived from its subject CN if it chains to an installed root
  * through installed intermediates ({@link ChainValidator}), has {@code keyCertSign} (when it
- * has a Key Usage extension), isn't expired, and its slug is free. Re-uploading a certificate
- * that is already installed is a no-op.
+ * has a Key Usage extension) and its slug is free. Re-uploading a certificate that is already
+ * installed is a no-op.
  * <p>
  * Every other certificate is an end-entity certificate. It is published under the slug of its
  * issuing signing certificate, by serial, if it chains to an installed root through installed
  * intermediates (certificates in the body are only used for this once they are installed
- * themselves), isn't revoked by a current CRL on the path and isn't expired. Re-uploading the
- * identical certificate is a no-op; a different certificate with the same issuer and serial
+ * themselves). Re-uploading the identical certificate is a no-op; a different certificate with the same issuer and serial
  * is a {@code 409} conflict.
+ * <p>
+ * The certificate itself may be expired, not yet valid or revoked, as long as it and its path
+ * were valid at a common instant; but the signing certificates above it must not have expired
+ * or be revoked by a current CRL on this server (see {@link ChainValidator#validateUpload}).
  * <p>
  * The certificates of one body are processed together: one whose issuer is installed by an
  * earlier certificate of the same body is retried, so a chain can be uploaded in any order.
@@ -154,7 +157,7 @@ final class CertificateUpload implements Api.UploadHandler {
             return Outcome.rejected(400, null, "Key Usage does not include keyCertSign");
         }
         try {
-            validator.validate(cert, clock.instant());
+            validator.validateUpload(cert, clock.instant());
         } catch (ChainValidator.ValidationException e) {
             return Outcome.retryable(e.getMessage());
         }
@@ -187,7 +190,7 @@ final class CertificateUpload implements Api.UploadHandler {
     private Outcome processEndEntity(X509Certificate cert) throws IOException {
         List<SigningCert> path;
         try {
-            path = validator.validate(cert, clock.instant());
+            path = validator.validateUpload(cert, clock.instant());
         } catch (ChainValidator.ValidationException e) {
             return Outcome.retryable(e.getMessage());
         }

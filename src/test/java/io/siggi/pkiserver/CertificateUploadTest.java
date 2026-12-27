@@ -60,7 +60,8 @@ class CertificateUploadTest {
     @BeforeAll
     static void setUpRoot() throws Exception {
         rootKey = keyPair();
-        root = new Spec("CN=Siggi.io", "CN=Siggi.io", rootKey).key(rootKey).build();
+        root = new Spec("CN=Siggi.io", "CN=Siggi.io", rootKey).key(rootKey)
+                .validity(NOW.minus(Duration.ofDays(365)), NOW.plus(Duration.ofDays(3650))).build();
     }
 
     @AfterEach
@@ -225,15 +226,14 @@ class CertificateUploadTest {
     }
 
     @Test
-    void expiredIsRejected() throws Exception {
+    void expiredIsAccepted() throws Exception {
         start();
         X509Certificate old = new Spec("CN=Old", "CN=Siggi.io", rootKey)
                 .validity(NOW.minus(Duration.ofDays(60)), NOW.minus(Duration.ofDays(1))).build();
         Response r = upload(old);
-        assertEquals(400, r.status());
-        assertTrue(r.error().contains("expired"), r.error());
-        assertEquals("rejected", r.result(0).get("result").getAsString());
-        assertNull(server.getStore().signingCert("old"));
+        assertEquals(200, r.status(), r.json().toString());
+        assertEquals("installed", r.result(0).get("result").getAsString());
+        assertNotNull(server.getStore().signingCert("old"));
     }
 
     @Test
@@ -403,14 +403,13 @@ class CertificateUploadTest {
     }
 
     @Test
-    void revokedEndEntityIsRejected() throws Exception {
+    void revokedEndEntityIsAccepted() throws Exception {
         X509Certificate revoked = new Spec("CN=revoked.example.com", "CN=Siggi.io", rootKey).endEntity().build();
         store().addCrl("root2026", rootCrl(1, revoked), CrlState.CURRENT, NOW);
         start();
         Response r = upload(revoked);
-        assertEquals(400, r.status());
-        assertTrue(r.error().contains("revoked by CRL #1 of \"root2026\""), r.error());
-        assertTrue(server.getStore().endEntityCerts("root2026").isEmpty());
+        assertEquals(200, r.status(), r.json().toString());
+        assertEquals(1, server.getStore().endEntityCerts("root2026").size());
     }
 
     @Test
@@ -422,17 +421,19 @@ class CertificateUploadTest {
         start();
         Response r = upload(new Spec("CN=www.example.com", "CN=Inter", interKey).endEntity().build());
         assertEquals(400, r.status());
-        assertTrue(r.error().contains("CN=Inter") && r.error().contains("revoked"), r.error());
+        assertTrue(r.error().contains("\"inter\" (CN=Inter, serial") && r.error().contains("revoked by CRL #1"),
+                r.error());
+        assertTrue(server.getStore().endEntityCerts("inter").isEmpty());
     }
 
     @Test
-    void expiredEndEntityIsRejectedButNotYetValidIsAccepted() throws Exception {
+    void expiredAndNotYetValidEndEntitiesAreAccepted() throws Exception {
         start();
         X509Certificate expired = new Spec("CN=old.example.com", "CN=Siggi.io", rootKey).endEntity()
                 .validity(NOW.minus(Duration.ofDays(60)), NOW.minus(Duration.ofDays(1))).build();
         Response r = upload(expired);
-        assertEquals(400, r.status());
-        assertTrue(r.error().contains("expired"), r.error());
+        assertEquals(200, r.status(), r.json().toString());
+        assertEquals("published", r.result(0).get("result").getAsString());
 
         X509Certificate future = new Spec("CN=new.example.com", "CN=Siggi.io", rootKey).endEntity()
                 .validity(NOW.plus(Duration.ofDays(10)), NOW.plus(Duration.ofDays(100))).build();
@@ -497,16 +498,13 @@ class CertificateUploadTest {
     }
 
     @Test
-    void revokedByCurrentCrlIsRejected() throws Exception {
+    void revokedByCurrentCrlIsAccepted() throws Exception {
         X509Certificate revoked = new Spec("CN=Revoked", "CN=Siggi.io", rootKey).build();
         store().addCrl("root2026", rootCrl(1, revoked), CrlState.CURRENT, NOW);
         start();
         Response r = upload(revoked);
-        assertEquals(400, r.status());
-        assertTrue(r.error().contains("revoked by CRL #1 of \"root2026\""), r.error());
-
-        // a non-revoked sibling is fine
-        assertEquals(200, upload(new Spec("CN=Fine", "CN=Siggi.io", rootKey).build()).status());
+        assertEquals(200, r.status(), r.json().toString());
+        assertNotNull(server.getStore().signingCert("revoked"));
     }
 
     @Test
@@ -519,6 +517,46 @@ class CertificateUploadTest {
         Response r = upload(new Spec("CN=Sub", "CN=Inter", interKey).build());
         assertEquals(400, r.status());
         assertTrue(r.error().contains("CN=Inter") && r.error().contains("revoked"), r.error());
+
+        // Revoked under a revoked CA's parent: the whole subtree is closed.
+        KeyPair subKey = keyPair();
+        X509Certificate sub = new Spec("CN=Sub", "CN=Inter", interKey).key(subKey).build();
+        server.getStore().addSigningCert("sub", sub);
+        r = upload(new Spec("CN=leaf.example.com", "CN=Sub", subKey).endEntity().build());
+        assertEquals(400, r.status());
+        assertTrue(r.error().contains("\"inter\"") && r.error().contains("revoked"), r.error());
+    }
+
+    @Test
+    void nothingIsAcceptedUnderAnExpiredIntermediate() throws Exception {
+        KeyPair interKey = keyPair();
+        X509Certificate inter = new Spec("CN=Inter", "CN=Siggi.io", rootKey).key(interKey)
+                .validity(NOW.minus(Duration.ofDays(60)), NOW.minus(Duration.ofDays(10))).build();
+        store().addSigningCert("inter", inter);
+        start();
+        // Issued while the intermediate was valid, but it has expired since.
+        Response r = upload(new Spec("CN=old.example.com", "CN=Inter", interKey).endEntity()
+                .validity(NOW.minus(Duration.ofDays(30)), NOW.minus(Duration.ofDays(5))).build());
+        assertEquals(400, r.status());
+        assertTrue(r.error().contains("\"inter\" (CN=Inter) expired on"), r.error());
+        assertTrue(server.getStore().endEntityCerts("inter").isEmpty());
+    }
+
+    @Test
+    void expiredEndEntityUnderValidIntermediateIsAccepted() throws Exception {
+        KeyPair interKey = keyPair();
+        X509Certificate inter = new Spec("CN=Inter", "CN=Siggi.io", rootKey).key(interKey)
+                .validity(NOW.minus(Duration.ofDays(60)), NOW.plus(Duration.ofDays(60))).build();
+        store().addSigningCert("inter", inter);
+        start();
+        Response r = upload(new Spec("CN=old.example.com", "CN=Inter", interKey).endEntity()
+                .validity(NOW.minus(Duration.ofDays(30)), NOW.minus(Duration.ofDays(5))).build());
+        assertEquals(200, r.status(), r.json().toString());
+        // Valid only from before the intermediate was: no common instant, rejected.
+        r = upload(new Spec("CN=early.example.com", "CN=Inter", interKey).endEntity()
+                .validity(NOW.minus(Duration.ofDays(90)), NOW.minus(Duration.ofDays(70))).build());
+        assertEquals(400, r.status());
+        assertTrue(r.error().contains("path validation failed"), r.error());
     }
 
     @Test
